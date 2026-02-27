@@ -171,6 +171,14 @@ class Settings(BaseSettings):
         True,
         description="Conversational agentic mode (default) vs classic command mode",
     )
+    enable_voice_messages: bool = Field(
+        False,
+        description="Enable voice message transcription via local Whisper model",
+    )
+    whisper_model_size: str = Field(
+        "base",
+        description="Whisper model size: tiny, base, small, medium, large",
+    )
 
     # Reply quoting
     reply_quote: bool = Field(
@@ -346,6 +354,16 @@ class Settings(BaseSettings):
         if mode not in {"private", "group"}:
             raise ValueError("project_threads_mode must be one of ['private', 'group']")
         return mode
+
+    @field_validator("whisper_model_size", mode="before")
+    @classmethod
+    def validate_whisper_model_size(cls, v: Any) -> str:
+        """Validate Whisper model size."""
+        valid_sizes = {"tiny", "base", "small", "medium", "large"}
+        size = str(v).strip().lower()
+        if size not in valid_sizes:
+            raise ValueError(f"whisper_model_size must be one of {sorted(valid_sizes)}")
+        return size
 
     @field_validator("project_threads_chat_id", mode="before")
     @classmethod

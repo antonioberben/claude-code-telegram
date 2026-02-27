@@ -1,5 +1,8 @@
 # Claude Code Telegram Bot
 
+Disclaimer: This is an independent project and is not affiliated with or endorsed by Anthropic. Use at your own risk.
+This project is an extended version of the original [claude-telegram](https://github.com/RichardAtCT/claude-code-telegram)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
@@ -39,25 +42,10 @@ Bot: Running pytest...
 
 ### 2. Install
 
-Choose your preferred method:
-
-#### Option A: Install from a release tag (Recommended)
+#### Option A: From source (for development)
 
 ```bash
-# Using uv (recommended — installs in an isolated environment)
-uv tool install git+https://github.com/RichardAtCT/claude-code-telegram@v1.3.0
-
-# Or using pip
-pip install git+https://github.com/RichardAtCT/claude-code-telegram@v1.3.0
-
-# Track the latest stable release
-pip install git+https://github.com/RichardAtCT/claude-code-telegram@latest
-```
-
-#### Option B: From source (for development)
-
-```bash
-git clone https://github.com/RichardAtCT/claude-code-telegram.git
+git clone https://github.com/antonioberben/claude-code-telegram.git
 cd claude-code-telegram
 make dev  # requires Poetry
 ```

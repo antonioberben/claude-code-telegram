@@ -336,6 +336,12 @@ class MessageOrchestrator:
             group=10,
         )
 
+        # Voice messages -> transcribe + Claude
+        app.add_handler(
+            MessageHandler(filters.VOICE, self._inject_deps(self.agentic_voice)),
+            group=10,
+        )
+
         # Only cd: callbacks (for project selection), scoped by pattern
         app.add_handler(
             CallbackQueryHandler(
@@ -386,6 +392,10 @@ class MessageOrchestrator:
         )
         app.add_handler(
             MessageHandler(filters.PHOTO, self._inject_deps(message.handle_photo)),
+            group=10,
+        )
+        app.add_handler(
+            MessageHandler(filters.VOICE, self._inject_deps(message.handle_voice)),
             group=10,
         )
         app.add_handler(
@@ -1328,6 +1338,241 @@ class MessageOrchestrator:
             await progress_msg.edit_text(_format_error_message(e), parse_mode="HTML")
             logger.error(
                 "Claude photo processing failed", error=str(e), user_id=user_id
+            )
+
+
+    async def agentic_voice(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Transcribe voice message and process as text -> Claude."""
+        user_id = update.effective_user.id
+        voice = update.message.voice
+
+        logger.info(
+            "Agentic voice message",
+            user_id=user_id,
+            duration=voice.duration,
+            file_size=voice.file_size,
+        )
+
+        # Check feature availability
+        features = context.bot_data.get("features")
+        voice_handler = features.get_voice_handler() if features else None
+
+        if not voice_handler:
+            await update.message.reply_text(
+                "Voice messages are not enabled. "
+                "Set ENABLE_VOICE_MESSAGES=true to activate."
+            )
+            return
+
+        # Rate limit check
+        rate_limiter = context.bot_data.get("rate_limiter")
+        if rate_limiter:
+            allowed, limit_message = await rate_limiter.check_rate_limit(
+                user_id, 0.002
+            )
+            if not allowed:
+                await update.message.reply_text(f"Rate limit: {limit_message}")
+                return
+
+        chat = update.message.chat
+        await chat.send_action("typing")
+        progress_msg = await update.message.reply_text("Transcribing voice message...")
+
+        try:
+            # Download voice file
+            file = await voice.get_file()
+            voice_bytes = await file.download_as_bytearray()
+
+            # Transcribe
+            transcription = await voice_handler.transcribe_voice(
+                bytes(voice_bytes), duration=voice.duration
+            )
+
+            message_text = transcription.text
+            await progress_msg.edit_text(
+                f"Working... Heard: '{message_text[:200]}'"
+            )
+
+        except (ValueError, RuntimeError) as e:
+            await progress_msg.edit_text(f"Transcription failed: {e}")
+            logger.warning(
+                "Voice transcription failed",
+                user_id=user_id,
+                error=str(e),
+            )
+            return
+        except Exception as e:
+            await progress_msg.edit_text(
+                "Failed to process voice message. Please try again or type your message."
+            )
+            logger.error(
+                "Voice processing error",
+                user_id=user_id,
+                error=str(e),
+            )
+            return
+
+        # From here, same flow as agentic_text
+        claude_integration = context.bot_data.get("claude_integration")
+        if not claude_integration:
+            await progress_msg.edit_text(
+                "Claude integration not available. Check configuration."
+            )
+            return
+
+        current_dir = context.user_data.get(
+            "current_directory", self.settings.approved_directory
+        )
+        session_id = context.user_data.get("claude_session_id")
+        force_new = bool(context.user_data.get("force_new_session"))
+
+        verbose_level = self._get_verbose_level(context)
+        tool_log: List[Dict[str, Any]] = []
+        mcp_images_voice: List[ImageAttachment] = []
+        on_stream = self._make_stream_callback(
+            verbose_level,
+            progress_msg,
+            tool_log,
+            time.time(),
+            mcp_images=mcp_images_voice,
+            approved_directory=self.settings.approved_directory,
+        )
+
+        heartbeat = self._start_typing_heartbeat(chat)
+        success = True
+        try:
+            claude_response = await claude_integration.run_command(
+                prompt=message_text,
+                working_directory=current_dir,
+                user_id=user_id,
+                session_id=session_id,
+                on_stream=on_stream,
+                force_new=force_new,
+            )
+
+            if force_new:
+                context.user_data["force_new_session"] = False
+
+            context.user_data["claude_session_id"] = claude_response.session_id
+
+            from .handlers.message import _update_working_directory_from_claude_response
+
+            _update_working_directory_from_claude_response(
+                claude_response, context, self.settings, user_id
+            )
+
+            storage = context.bot_data.get("storage")
+            if storage:
+                try:
+                    await storage.save_claude_interaction(
+                        user_id=user_id,
+                        session_id=claude_response.session_id,
+                        prompt=message_text,
+                        response=claude_response,
+                        ip_address=None,
+                    )
+                except Exception as e:
+                    logger.warning("Failed to log interaction", error=str(e))
+
+            from .utils.formatting import ResponseFormatter
+
+            formatter = ResponseFormatter(self.settings)
+            formatted_messages = formatter.format_claude_response(
+                claude_response.content
+            )
+
+        except Exception as e:
+            success = False
+            logger.error("Claude integration failed", error=str(e), user_id=user_id)
+            from .handlers.message import _format_error_message
+            from .utils.formatting import FormattedMessage
+
+            formatted_messages = [
+                FormattedMessage(_format_error_message(e), parse_mode="HTML")
+            ]
+        finally:
+            heartbeat.cancel()
+
+        try:
+            await progress_msg.delete()
+        except Exception:
+            logger.debug("Failed to delete progress message, ignoring")
+
+        images: List[ImageAttachment] = mcp_images_voice
+
+        caption_sent = False
+        if images and len(formatted_messages) == 1:
+            msg = formatted_messages[0]
+            if msg.text and len(msg.text) <= 1024:
+                try:
+                    caption_sent = await self._send_images(
+                        update,
+                        images,
+                        reply_to_message_id=update.message.message_id,
+                        caption=msg.text,
+                        caption_parse_mode=msg.parse_mode,
+                    )
+                except Exception as img_err:
+                    logger.warning("Image+caption send failed", error=str(img_err))
+
+        if not caption_sent:
+            for i, message in enumerate(formatted_messages):
+                if not message.text or not message.text.strip():
+                    continue
+                try:
+                    await update.message.reply_text(
+                        message.text,
+                        parse_mode=message.parse_mode,
+                        reply_markup=None,
+                        reply_to_message_id=(
+                            update.message.message_id if i == 0 else None
+                        ),
+                    )
+                    if i < len(formatted_messages) - 1:
+                        await asyncio.sleep(0.5)
+                except Exception as send_err:
+                    logger.warning(
+                        "Failed to send HTML response, retrying as plain text",
+                        error=str(send_err),
+                        message_index=i,
+                    )
+                    try:
+                        await update.message.reply_text(
+                            message.text,
+                            reply_markup=None,
+                            reply_to_message_id=(
+                                update.message.message_id if i == 0 else None
+                            ),
+                        )
+                    except Exception as plain_err:
+                        await update.message.reply_text(
+                            f"Failed to deliver response "
+                            f"(Telegram error: {str(plain_err)[:150]}). "
+                            f"Please try again.",
+                            reply_to_message_id=(
+                                update.message.message_id if i == 0 else None
+                            ),
+                        )
+
+            if images:
+                try:
+                    await self._send_images(
+                        update,
+                        images,
+                        reply_to_message_id=update.message.message_id,
+                    )
+                except Exception as img_err:
+                    logger.warning("Image send failed", error=str(img_err))
+
+        audit_logger = context.bot_data.get("audit_logger")
+        if audit_logger:
+            await audit_logger.log_command(
+                user_id=user_id,
+                command="voice_message",
+                args=[message_text[:100]],
+                success=success,
             )
 
     async def agentic_repo(

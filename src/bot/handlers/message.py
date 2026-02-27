@@ -1012,6 +1012,130 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
 
 
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle voice message uploads."""
+    user_id = update.effective_user.id
+    voice = update.message.voice
+    settings: Settings = context.bot_data["settings"]
+
+    # Check if voice handler is available
+    features = context.bot_data.get("features")
+    voice_handler = features.get_voice_handler() if features else None
+
+    if not voice_handler:
+        await update.message.reply_text(
+            "Voice messages are not enabled. "
+            "Set ENABLE_VOICE_MESSAGES=true to activate.",
+            parse_mode="HTML",
+        )
+        return
+
+    # Rate limit
+    rate_limiter: Optional[RateLimiter] = context.bot_data.get("rate_limiter")
+    if rate_limiter:
+        allowed, limit_message = await rate_limiter.check_rate_limit(user_id, 0.002)
+        if not allowed:
+            await update.message.reply_text(f"Rate limit: {limit_message}")
+            return
+
+    progress_msg = await update.message.reply_text(
+        "Transcribing voice message...",
+        parse_mode="HTML",
+    )
+
+    try:
+        # Download
+        file = await voice.get_file()
+        voice_bytes = await file.download_as_bytearray()
+
+        # Transcribe
+        transcription = await voice_handler.transcribe_voice(
+            bytes(voice_bytes), duration=voice.duration
+        )
+        message_text = transcription.text
+
+        await progress_msg.edit_text(
+            f"Processing: '{message_text[:200]}'...",
+            parse_mode="HTML",
+        )
+
+    except (ValueError, RuntimeError) as e:
+        await progress_msg.edit_text(f"Transcription failed: {e}")
+        return
+    except Exception as e:
+        logger.error("Voice processing error", error=str(e), user_id=user_id)
+        await progress_msg.edit_text(
+            "Failed to process voice message. Please try again."
+        )
+        return
+
+    # Get Claude integration
+    claude_integration = context.bot_data.get("claude_integration")
+    if not claude_integration:
+        await progress_msg.edit_text(
+            "Claude integration not available.",
+            parse_mode="HTML",
+        )
+        return
+
+    current_dir = context.user_data.get(
+        "current_directory", settings.approved_directory
+    )
+    session_id = context.user_data.get("claude_session_id")
+    force_new = bool(context.user_data.get("force_new_session"))
+
+    try:
+        claude_response = await claude_integration.run_command(
+            prompt=message_text,
+            working_directory=current_dir,
+            user_id=user_id,
+            session_id=session_id,
+            force_new=force_new,
+        )
+
+        if force_new:
+            context.user_data["force_new_session"] = False
+
+        context.user_data["claude_session_id"] = claude_response.session_id
+
+        _update_working_directory_from_claude_response(
+            claude_response, context, settings, user_id
+        )
+
+        from ..utils.formatting import ResponseFormatter
+
+        formatter = ResponseFormatter(settings)
+        formatted_messages = formatter.format_claude_response(
+            claude_response.content
+        )
+
+        await progress_msg.delete()
+
+        for i, message in enumerate(formatted_messages):
+            await update.message.reply_text(
+                message.text,
+                parse_mode=message.parse_mode,
+                reply_markup=message.reply_markup,
+                reply_to_message_id=(
+                    update.message.message_id if i == 0 else None
+                ),
+            )
+
+            if i < len(formatted_messages) - 1:
+                await asyncio.sleep(0.5)
+
+    except Exception as e:
+        await progress_msg.edit_text(
+            _format_error_message(e), parse_mode="HTML"
+        )
+        logger.error(
+            "Claude voice processing failed",
+            error=str(e),
+            user_id=user_id,
+        )
+
+
 def _estimate_text_processing_cost(text: str) -> float:
     """Estimate cost for processing text message."""
     # Base cost
